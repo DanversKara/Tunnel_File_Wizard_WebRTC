@@ -231,8 +231,21 @@
       maybeSend();
     };
     dc.onclose = () => {
+      rejectAllFileAcks();
       if (transferActive) setStatus('Connection closed mid-transfer. Re-scan the QR code to try again.', 'bad');
       pickLabel.classList.add('disabled');
+    };
+    // PC acknowledgements: {type:'received', index} once it has a
+    // whole file. The sender waits for one per file before calling
+    // it sent (see sendFilesOverChannel).
+    dc.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'received' && sendAckWaiters[msg.index]) {
+          sendAckWaiters[msg.index].resolve();
+          delete sendAckWaiters[msg.index];
+        }
+      } catch {}
     };
   }
 
@@ -293,6 +306,25 @@
   }
 
   // ---------- sending (same wire protocol as the main page) ----------
+  // Per-file receiver acknowledgements: the PC sends {type:'received',
+  // index} after it has a whole file, and this page waits for it
+  // before calling that file sent. Without this, "100% / Sent" only
+  // means the last chunk was queued — the PC may still be well
+  // behind, so a user who trusts the 100% and disconnects kills a
+  // transfer the PC hasn't finished.
+  const sendAckWaiters = {};
+  function waitForFileAck(index) {
+    return new Promise((resolve, reject) => {
+      sendAckWaiters[index] = { resolve, reject };
+    });
+  }
+  function rejectAllFileAcks() {
+    for (const k of Object.keys(sendAckWaiters)) {
+      try { sendAckWaiters[k].reject(new Error('closed')); } catch {}
+      delete sendAckWaiters[k];
+    }
+  }
+
   function maybeSend() {
     if (!pendingFiles.length) return;
     if (!dc || dc.readyState !== 'open') {
@@ -315,7 +347,7 @@
 
     let chain = Promise.resolve();
     files.forEach((file, i) => {
-      chain = chain.then(() => {
+      chain = chain.then(async () => {
         if (channel.readyState !== 'open') throw new Error('closed');
         if (multi) setStatus(`Sending file ${i + 1} of ${files.length}: ${file.name}…`);
         channel.send(JSON.stringify({
@@ -323,21 +355,34 @@
           mime: file.type || 'application/octet-stream',
           index: i + 1, total: files.length
         }));
-        return streamFile(channel, file, (n) => {
+        await streamFile(channel, file, (n) => {
           sendState.sentBytes += n;
+          // Honest progress: bytes that have actually left this
+          // phone (sent minus still-buffered), not bytes merely
+          // handed to the channel.
+          const transmitted = Math.max(0, sendState.sentBytes - (channel.bufferedAmount || 0));
           const pct = sendState.totalBytes > 0
-            ? Math.min(100, Math.round((sendState.sentBytes / sendState.totalBytes) * 100)) : 100;
+            ? Math.min(100, Math.round((transmitted / sendState.totalBytes) * 100)) : 100;
           progressFill.style.width = pct + '%';
-          updateProgressLabel(sendState.sentBytes, sendState.totalBytes,
+          updateProgressLabel(transmitted, sendState.totalBytes,
             multi ? `File ${i + 1} of ${files.length} · ` : '');
-        }).then(() => {
-          if (channel.readyState === 'open') channel.send(JSON.stringify({ type: 'done' }));
         });
+        if (channel.readyState === 'open') {
+          // Wait for the PC to confirm it has the whole file before
+          // calling this file sent. 'done' alone only means we
+          // queued the last chunk.
+          const ack = waitForFileAck(i + 1);
+          channel.send(JSON.stringify({ type: 'done' }));
+          await ack;
+        }
       });
     });
     chain.then(() => {
       if (channel.readyState === 'open') channel.send(JSON.stringify({ type: 'all-done', count: files.length }));
       transferActive = false;
+      // The PC confirmed every file, so 100% is true now.
+      progressFill.style.width = '100%';
+      updateProgressLabel(sendState.totalBytes, sendState.totalBytes, '');
       setStatus(multi ? `All ${files.length} files sent. You can close this page.` : 'Sent. You can close this page.', 'good');
     }).catch(() => {
       // connection dropped mid-send; the channel/connection handlers own the UI from here

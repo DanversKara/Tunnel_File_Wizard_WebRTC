@@ -976,7 +976,19 @@
           startTransferTimer('send', () => ({ done: sendState.sentBytes, total: sendState.totalBytes }));
           sendFilesOverChannel(dc, selectedFiles);
         };
-        dc.onclose = () => handleChannelClosed('send');
+        dc.onclose = () => { rejectAllFileAcks(); handleChannelClosed('send'); };
+        // Receiver acknowledgements: {type:'received', index} once it
+        // has a whole file. The sender waits for one per file before
+        // calling it sent (see sendFilesOverChannel).
+        dc.onmessage = (e) => {
+          try {
+            const msg = JSON.parse(e.data);
+            if (msg.type === 'received' && sendAckWaiters[msg.index]) {
+              sendAckWaiters[msg.index].resolve();
+              delete sendAckWaiters[msg.index];
+            }
+          } catch {}
+        };
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
@@ -1042,6 +1054,26 @@
     }
   });
 
+  // Per-file receiver acknowledgements (sender side): after the
+  // receiver has a whole file it sends {type:'received', index}, and
+  // the sender waits for it before calling that file sent. Without
+  // this, the sender's "100% / complete" only means it queued the
+  // last chunk — the receiver may still be well behind (the sender
+  // can hold up to 8MB queued), so a user who trusts the 100% and
+  // disconnects kills a transfer the receiver hasn't finished.
+  const sendAckWaiters = {};
+  function waitForFileAck(index) {
+    return new Promise((resolve, reject) => {
+      sendAckWaiters[index] = { resolve, reject };
+    });
+  }
+  function rejectAllFileAcks() {
+    for (const k of Object.keys(sendAckWaiters)) {
+      try { sendAckWaiters[k].reject(new Error('closed')); } catch {}
+      delete sendAckWaiters[k];
+    }
+  }
+
   // Sends every selected file back-to-back over one data channel. The
   // receiver downloads each file the moment it completes (1 by 1) — no
   // zipping step, so memory stays flat no matter how many files are queued.
@@ -1057,7 +1089,7 @@
 
     let chain = Promise.resolve();
     files.forEach((file, i) => {
-      chain = chain.then(() => {
+      chain = chain.then(async () => {
         if (channel.readyState !== 'open') throw new Error('closed');
         if (multi) setStatus(sendStatus, `Sending file ${i + 1} of ${files.length}: ${file.name}…`);
         channel.send(JSON.stringify({
@@ -1065,22 +1097,36 @@
           mime: file.type || 'application/octet-stream',
           index: i + 1, total: files.length
         }));
-        return streamFile(channel, file, (n) => {
+        await streamFile(channel, file, (n) => {
           sendState.sentBytes += n;
+          // Honest progress: bytes that have actually left this
+          // browser (sent minus still-buffered), not bytes merely
+          // handed to the channel. Counting queued bytes lets the bar
+          // hit 100% while the receiver is still well behind.
+          const transmitted = Math.max(0, sendState.sentBytes - (channel.bufferedAmount || 0));
           const pct = sendState.totalBytes > 0
-            ? Math.min(100, Math.round((sendState.sentBytes / sendState.totalBytes) * 100)) : 100;
+            ? Math.min(100, Math.round((transmitted / sendState.totalBytes) * 100)) : 100;
           sendProgressFill.style.width = pct + '%';
-          updateProgressLabel(sendProgressLabel, sendState.sentBytes, sendState.totalBytes,
+          updateProgressLabel(sendProgressLabel, transmitted, sendState.totalBytes,
             multi ? `File ${i + 1} of ${files.length} · ` : '');
-        }).then(() => {
-          if (channel.readyState === 'open') channel.send(JSON.stringify({ type: 'done' }));
         });
+        if (channel.readyState === 'open') {
+          // Wait for the receiver to confirm it has the whole file
+          // before calling this file sent. 'done' alone only means
+          // we queued the last chunk.
+          const ack = waitForFileAck(i + 1);
+          channel.send(JSON.stringify({ type: 'done' }));
+          await ack;
+        }
       });
     });
     chain.then(() => {
       if (channel.readyState === 'open') channel.send(JSON.stringify({ type: 'all-done', count: files.length }));
       transferActive = false;
       stopTransferTimer('send', true);
+      // The receiver confirmed every file, so 100% is true now.
+      sendProgressFill.style.width = '100%';
+      updateProgressLabel(sendProgressLabel, sendState.totalBytes, sendState.totalBytes, '');
       setStatus(sendStatus, multi ? `All ${files.length} files sent.` : 'Transfer complete.', false, true);
     }).catch(() => {
       // connection dropped mid-send; handleChannelClosed('send') owns the UI from here
@@ -1205,6 +1251,12 @@
             const index = (incomingMeta && incomingMeta.index) || 1;
             const moreComing = index < total;
             transferActive = moreComing; // keep the beforeunload guard between files
+            // Confirm receipt back to the sender: the channel is
+            // ordered, so 'done' arriving means every chunk before it
+            // arrived too. The sender waits for this before calling
+            // the file sent — without it, its "100%" only means it
+            // queued the last chunk.
+            try { dc.send(JSON.stringify({ type: 'received', index })); } catch {}
             finishDownload(incomingMeta, chunks, moreComing);
             if (moreComing) {
               setStatus(recvStatus, `Saved ${incomingMeta.name} — waiting for file ${index + 1} of ${total}…`);
@@ -1470,6 +1522,12 @@
             const index = (phoneMeta && phoneMeta.index) || 1;
             const moreComing = index < total;
             transferActive = moreComing;
+            // Confirm receipt back to the phone: the channel is
+            // ordered, so 'done' arriving means every chunk before it
+            // arrived too. The phone waits for this before calling
+            // the file sent — without it, its "100%" only means it
+            // queued the last chunk.
+            try { phoneDc.send(JSON.stringify({ type: 'received', index })); } catch {}
             finishPhoneFile(phoneMeta, phoneChunks, moreComing);
           } else if (msg.type === 'all-done') {
             transferActive = false;
