@@ -298,6 +298,7 @@
   <div class="tabs">
     <div class="tab active" data-tab="send">Send</div>
     <div class="tab" data-tab="receive">Receive</div>
+    <div class="tab" data-tab="phone">Phone upload</div>
   </div>
 
   <!-- SEND -->
@@ -413,6 +414,45 @@
     <div class="warn-banner">
       <span class="icon">⚠️</span>
       <span>The sender must keep their tab open and stay online until the transfer finishes. If their connection drops, the transfer stops and they'll need to send it again from the start.</span>
+    </div>
+  </div>
+
+  <!-- PHONE UPLOAD -->
+  <div class="panel hidden" id="panel-phone">
+    <p class="sub" style="margin-top:0">Put a file from a phone onto this computer. Create an upload room, point the phone's camera at the QR code, and the phone picks a file and sends it straight here — no typing, no app.</p>
+
+    <div class="field">
+      <label><input type="checkbox" id="phone-pw-toggle" /> Password protect this upload room</label>
+      <input type="password" id="phone-pw-input" class="hidden" placeholder="Choose a password" autocomplete="new-password" />
+    </div>
+
+    <button id="btn-create-upload">Create upload room</button>
+
+    <div class="code-box hidden" id="phone-code-box">
+      <div class="label">Scan this with the phone's camera</div>
+      <div class="code" id="phone-code">------</div>
+      <div class="lock-note hidden" id="phone-lock-note">🔒 Password required to join</div>
+      <div class="qr-wrap"><img id="phone-qr-img" alt="QR code for the phone upload page" /></div>
+      <div class="btn-row" style="width:100%">
+        <button class="secondary" id="btn-copy-phone-code" style="margin-top:0">Copy code</button>
+        <button class="secondary" id="btn-copy-phone-link" style="margin-top:0">Copy link</button>
+        <button class="secondary" id="btn-copy-phone-qr" style="margin-top:0">Copy QR</button>
+      </div>
+    </div>
+
+    <div class="conn-badge" id="phone-conn-badge">
+      <span class="conn-dot" id="phone-conn-dot"></span>
+      <span id="phone-conn-label">Not connected yet</span>
+    </div>
+
+    <div class="progress" id="phone-progress"><div class="progress-fill" id="phone-progress-fill"></div></div>
+    <div class="progress-label" id="phone-progress-label"></div>
+    <div class="meta hidden" id="phone-received"></div>
+    <div class="status" id="phone-status"></div>
+
+    <div class="warn-banner">
+      <span class="icon">⚠️</span>
+      <span>Keep this tab open and this device online while the phone sends. Received files are added to the Send tab — switch there and tap Create transfer to share them onward.</span>
     </div>
   </div>
 
@@ -624,10 +664,12 @@
     document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
     const sendPanel = document.getElementById('panel-send');
     const recvPanel = document.getElementById('panel-receive');
+    const phonePanel = document.getElementById('panel-phone');
     sendPanel.classList.toggle('hidden', name !== 'send');
     recvPanel.classList.toggle('hidden', name !== 'receive');
+    phonePanel.classList.toggle('hidden', name !== 'phone');
     // Re-trigger the reveal animation on whichever panel just became visible.
-    const active = name === 'send' ? sendPanel : recvPanel;
+    const active = name === 'send' ? sendPanel : name === 'phone' ? phonePanel : recvPanel;
     active.classList.remove('panel-enter');
     void active.offsetWidth; // force reflow so the animation restarts
     active.classList.add('panel-enter');
@@ -1357,6 +1399,240 @@
     setTimeout(() => URL.revokeObjectURL(url), 4000);
     if (!moreComing) setStatus(recvStatus, 'Download complete.', false, true);
   }
+
+  // =====================================================================
+  // PHONE UPLOAD (this PC receives a file from a phone)
+  // =====================================================================
+  // The PC creates an empty room (no files of its own) and shows a QR
+  // code for /upload.html with the room code in the URL fragment. The
+  // phone joins as the sender: it creates the data channel and the
+  // offer, and this side answers and receives — the mirror image of
+  // the Send flow. A received file is kept as a File object and added
+  // to the Send tab's file list, so the user can share it onward with
+  // the normal Create transfer flow.
+  const phonePwToggle = document.getElementById('phone-pw-toggle');
+  const phonePwInput = document.getElementById('phone-pw-input');
+  const btnCreateUpload = document.getElementById('btn-create-upload');
+  const phoneStatus = document.getElementById('phone-status');
+  const phoneProgress = document.getElementById('phone-progress');
+  const phoneProgressFill = document.getElementById('phone-progress-fill');
+  const phoneProgressLabel = document.getElementById('phone-progress-label');
+  const phoneReceivedEl = document.getElementById('phone-received');
+
+  let phoneRoomId = null;
+  let phoneRoomPassword = '';
+  let phonePc = null; // peer connection for this upload room (separate from the shared `pc`)
+  let phoneDc = null;
+  let phoneMeta = null;
+  let phoneChunks = [];
+  let phoneReceivedBytes = 0;
+  let phoneLost = false;
+
+  phonePwToggle.addEventListener('change', () => {
+    phonePwInput.classList.toggle('hidden', !phonePwToggle.checked);
+    if (!phonePwToggle.checked) phonePwInput.value = '';
+  });
+
+  function buildUploadUrl(roomId, password) {
+    const url = new URL('upload.html', location.href);
+    url.search = '';
+    url.hash = `t=${encodeShareToken(roomId, password)}`;
+    return url.toString();
+  }
+
+  function ensurePhonePc() {
+    if (phonePc) return phonePc;
+    phonePc = newPeerConnection((channel) => {
+      phoneDc = channel;
+      phoneDc.binaryType = 'arraybuffer';
+      phoneDc.onopen = () => {
+        setConnBadge('phone', 'good', 'Phone connected');
+        setStatus(phoneStatus, 'Phone connected. Waiting for it to pick a file…');
+      };
+      phoneDc.onclose = () => handlePhoneLost('The phone disconnected.');
+      phoneDc.onmessage = (e) => {
+        if (typeof e.data === 'string') {
+          const msg = JSON.parse(e.data);
+          if (msg.type === 'meta') {
+            phoneMeta = msg;
+            phoneReceivedBytes = 0;
+            phoneChunks = [];
+            transferActive = true;
+            const total = msg.total || 1, index = msg.index || 1;
+            const countPrefix = total > 1 ? `File ${index} of ${total} — ` : '';
+            setStatus(phoneStatus, `Receiving ${countPrefix}${msg.name} (${formatBytes(msg.size)})…`);
+            phoneProgress.classList.add('on');
+            phoneProgressLabel.classList.add('on');
+            updateProgressLabel(phoneProgressLabel, 0, phoneMeta.size || 0,
+              total > 1 ? `File ${index} of ${total} · ` : '');
+          } else if (msg.type === 'done') {
+            const total = (phoneMeta && phoneMeta.total) || 1;
+            const index = (phoneMeta && phoneMeta.index) || 1;
+            const moreComing = index < total;
+            transferActive = moreComing;
+            finishPhoneFile(phoneMeta, phoneChunks, moreComing);
+          } else if (msg.type === 'all-done') {
+            transferActive = false;
+            setStatus(phoneStatus, (msg.count > 1 ? `All ${msg.count} files received.` : 'File received.') + ' Added to the Send tab — switch there and tap Create transfer to share it onward.', false, true);
+          }
+        } else {
+          phoneChunks.push(e.data);
+          phoneReceivedBytes += e.data.byteLength;
+          if (phoneMeta && phoneMeta.size) {
+            const pct = Math.min(100, Math.round((phoneReceivedBytes / phoneMeta.size) * 100));
+            phoneProgressFill.style.width = pct + '%';
+            updateProgressLabel(phoneProgressLabel, phoneReceivedBytes, phoneMeta.size);
+          }
+        }
+      };
+    }, (state) => {
+      if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+        handlePhoneLost('The phone disconnected.');
+      }
+    });
+    return phonePc;
+  }
+
+  function finishPhoneFile(meta, chunks, moreComing) {
+    if (!meta) return;
+    const file = new File(chunks, meta.name, { type: meta.mime || 'application/octet-stream' });
+    // Add it to the Send tab's file list so the normal Create flow can share it onward.
+    setSelectedFiles([...selectedFiles, file]);
+    const line = document.createElement('div');
+    line.textContent = `✓ ${meta.name} (${formatBytes(meta.size)}) — added to Send`;
+    phoneReceivedEl.appendChild(line);
+    phoneReceivedEl.classList.remove('hidden');
+    if (!moreComing) setStatus(phoneStatus, 'Received. Added to the Send tab.', false, true);
+  }
+
+  function handlePhoneLost(message) {
+    if (phoneLost) return;
+    phoneLost = true;
+    transferActive = false;
+    // Drop the dead peer connection so a phone joining this same room
+    // later gets a fresh one.
+    phonePc = null;
+    phoneDc = null;
+    setConnBadge('phone', 'bad', 'Phone disconnected');
+    setStatus(phoneStatus, message + (phoneProgress.classList.contains('on') ? ' The transfer was interrupted — it needs to start over from a new upload room.' : ''), true);
+    btnCreateUpload.disabled = false;
+  }
+
+  btnCreateUpload.addEventListener('click', async () => {
+    btnCreateUpload.disabled = true;
+    phoneLost = false;
+    phoneMeta = null;
+    phoneChunks = [];
+    phoneReceivedBytes = 0;
+    phoneProgressFill.style.width = '0%';
+    phoneProgressLabel.classList.remove('on');
+    setStatus(phoneStatus, 'Setting up…');
+    setConnBadge('phone', 'waiting', 'Setting up…');
+    await loadIceConfig();
+    await connectSignaling();
+
+    const password = phonePwToggle.checked ? phonePwInput.value : '';
+    const deviceName = deviceNameInput.value.trim();
+
+    ws.onmessage = async (evt) => {
+      const msg = JSON.parse(evt.data);
+
+      if (msg.type === 'created') {
+        phoneRoomId = msg.roomId;
+        phoneRoomPassword = password;
+        const codeEl = document.getElementById('phone-code');
+        codeEl.textContent = msg.roomId;
+        codeEl.classList.toggle('small', msg.roomId.length > 6);
+        const codeBox = document.getElementById('phone-code-box');
+        codeBox.classList.remove('hidden');
+        codeBox.classList.remove('reveal');
+        void codeBox.offsetWidth; // force reflow so the reveal animation restarts
+        codeBox.classList.add('reveal');
+        document.getElementById('phone-lock-note').classList.toggle('hidden', !msg.protected);
+
+        const uploadUrl = buildUploadUrl(msg.roomId, password);
+        document.getElementById('phone-qr-img').src = `/api/qr?text=${encodeURIComponent(uploadUrl)}`;
+
+        setStatus(phoneStatus, 'Waiting for the phone to scan the code…');
+        setConnBadge('phone', 'waiting', 'Waiting for phone…');
+      }
+
+      if (msg.type === 'error') {
+        setStatus(phoneStatus, msg.message, true);
+        setConnBadge('phone', 'bad', 'Could not create upload room');
+        btnCreateUpload.disabled = false;
+      }
+
+      if (msg.type === 'peer-joined') {
+        phoneLost = false;
+        setStatus(phoneStatus, 'Phone connected. Negotiating direct link…');
+        setConnBadge('phone', 'waiting', 'Negotiating direct connection…');
+        ensurePhonePc();
+      }
+
+      if (msg.type === 'signal') {
+        const data = msg.data;
+        // The phone is the offerer here (it creates the data channel),
+        // so this side answers. Lazily create the peer connection in
+        // case the offer beats the peer-joined message.
+        if (data.sdp && data.sdp.type === 'offer') {
+          const conn = ensurePhonePc();
+          await conn.setRemoteDescription(data.sdp);
+          const answer = await conn.createAnswer();
+          await conn.setLocalDescription(answer);
+          sendSignal({ sdp: conn.localDescription });
+        } else if (data.candidate) {
+          try { if (phonePc) await phonePc.addIceCandidate(data.candidate); } catch {}
+        }
+      }
+
+      if (msg.type === 'peer-left') {
+        handlePhoneLost('The phone disconnected.');
+      }
+    };
+
+    ws.send(JSON.stringify({
+      type: 'create', password, theme: selectedTheme, senderName: deviceName,
+      message: '', nearby: false, deviceName, files: [],
+    }));
+  });
+
+  document.getElementById('btn-copy-phone-code').addEventListener('click', async (e) => {
+    if (!phoneRoomId) return;
+    const ok = await copyText(phoneRoomId);
+    flashCopied(e.currentTarget, ok ? 'Copied!' : 'Copy failed');
+  });
+  document.getElementById('btn-copy-phone-link').addEventListener('click', async (e) => {
+    if (!phoneRoomId) return;
+    const ok = await copyText(buildUploadUrl(phoneRoomId, phoneRoomPassword));
+    flashCopied(e.currentTarget, ok ? 'Copied!' : 'Copy failed');
+  });
+  document.getElementById('btn-copy-phone-qr').addEventListener('click', async (e) => {
+    const img = document.getElementById('phone-qr-img');
+    if (!img.src) return;
+    try {
+      const blob = await (await fetch(img.src)).blob();
+      if (!navigator.clipboard || !window.ClipboardItem) throw new Error('no image clipboard support');
+      await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+      flashCopied(e.currentTarget, 'Copied!');
+    } catch {
+      // Browser can't copy an image to the clipboard — fall back to downloading the PNG.
+      try {
+        const blob = await (await fetch(img.src)).blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `tunnel-file-wizard-upload-${phoneRoomId || 'qr'}.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        flashCopied(e.currentTarget, 'Downloaded');
+      } catch {
+        flashCopied(e.currentTarget, 'Copy failed');
+      }
+    }
+  });
 
   // ---------- shared connection-state handling ----------
   function handleConnectionStateChange(side, state) {

@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Send a file · Tunnel File Wizard</title>
+<style>
+  :root {
+    --bg: #12151a; --panel: #1a1e26; --line: #2a2f3a; --text: #e7e9ee;
+    --muted: #8b93a3; --accent: #e8a33d; --accent-fg: #1a1206; --inset: #0f1218;
+    --good: #7fbf6a; --bad: #e0708a;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #faf7f2; --panel: #ffffff; --line: #e7ded0; --text: #241d10;
+      --muted: #8a7d63; --accent: #c9822a; --accent-fg: #ffffff; --inset: #f3ede1;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; justify-content: center;
+  }
+  .wrap { width: 100%; max-width: 480px; padding: 28px 20px calc(28px + env(safe-area-inset-bottom)); }
+  .brand { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+  h1 { font-size: 24px; margin: 10px 0 6px; }
+  .sub { color: var(--muted); margin: 0 0 18px; font-size: 15px; }
+  .status { font-size: 15px; min-height: 22px; margin: 12px 0; }
+  .status.bad { color: var(--bad); }
+  .status.good { color: var(--good); }
+  .pick {
+    display: block; text-align: center; width: 100%;
+    background: var(--accent); color: var(--accent-fg);
+    font-size: 18px; font-weight: 600; border-radius: 12px;
+    padding: 18px 12px; cursor: pointer; margin: 8px 0 4px;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .pick.disabled { opacity: .45; pointer-events: none; }
+  .fname { font-size: 14px; color: var(--muted); margin: 10px 0; word-break: break-word; }
+  .fname.bad { color: var(--bad); }
+  .progress {
+    height: 10px; border-radius: 6px; background: var(--inset);
+    border: 1px solid var(--line); overflow: hidden; margin-top: 14px;
+    display: none;
+  }
+  .progress.on { display: block; }
+  .progress-fill { height: 100%; width: 0%; background: var(--accent); transition: width .15s; }
+  .progress-label { font-size: 14px; color: var(--muted); margin-top: 8px; min-height: 20px; display: none; }
+  .progress-label.on { display: block; }
+  .hint { font-size: 13px; color: var(--muted); margin-top: 22px; line-height: 1.5; }
+  .manual { margin-top: 16px; }
+  .manual input {
+    width: 100%; font-size: 17px; padding: 13px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--inset); color: var(--text);
+    margin-bottom: 10px;
+  }
+  .manual button {
+    width: 100%; font-size: 17px; font-weight: 600; padding: 14px;
+    border-radius: 10px; border: none; background: var(--accent); color: var(--accent-fg);
+    cursor: pointer;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">Tunnel File Wizard</div>
+  <h1>Send a file to the PC</h1>
+  <p class="sub" id="peer-line">Connecting…</p>
+
+  <div class="status" id="status">Connecting…</div>
+
+  <div class="manual hidden" id="manual">
+    <input type="text" id="manual-code" placeholder="6-digit code" maxlength="32"
+      autocapitalize="off" autocomplete="off" spellcheck="false" inputmode="text">
+    <input type="password" id="manual-pw" placeholder="Password (leave blank if none)" autocomplete="off">
+    <button type="button" id="btn-manual">Connect</button>
+  </div>
+
+  <label class="pick disabled" for="file-input" id="pick-label">Choose file</label>
+  <input type="file" id="file-input" multiple>
+  <div class="fname hidden" id="fname"></div>
+
+  <div class="progress" id="progress"><div class="progress-fill" id="progress-fill"></div></div>
+  <div class="progress-label" id="progress-label"></div>
+
+  <p class="hint">The file goes straight to the computer over a direct link — it never passes through a server. Keep this page open until the send finishes.</p>
+</div>
+
+<script>
+(() => {
+  // Slim mobile upload page.
+  //
+  // The PC creates an upload room and shows a QR code for a link to this
+  // page, with the room code (+ optional password) packed into the URL
+  // fragment. This page joins that room and sends the picked file(s)
+  // straight to the PC over WebRTC — the same meta/chunks/done protocol
+  // the main page uses, so the PC receives them with its normal handler.
+  // Everything is relative to the URL that was scanned: LAN IP or domain,
+  // whichever the QR encoded, is the origin this page talks to.
+
+  const statusEl = document.getElementById('status');
+  const peerLineEl = document.getElementById('peer-line');
+  const pickLabel = document.getElementById('pick-label');
+  const fileInput = document.getElementById('file-input');
+  const fnameEl = document.getElementById('fname');
+  const progressEl = document.getElementById('progress');
+  const progressFill = document.getElementById('progress-fill');
+  const progressLabel = document.getElementById('progress-label');
+  const manualEl = document.getElementById('manual');
+  const manualCode = document.getElementById('manual-code');
+  const manualPw = document.getElementById('manual-pw');
+  const btnManual = document.getElementById('btn-manual');
+
+  const CHUNK_SIZE = 64 * 1024;
+  const BUFFER_HIGH_WATER = 8 * 1024 * 1024;
+  const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024 * 1024;
+
+  let ws = null;
+  let pc = null;
+  let dc = null;
+  let iceServers = [];
+  let roomId = '';
+  let roomPassword = '';
+  let pendingFiles = [];
+  let transferActive = false;
+  const sendState = { sentBytes: 0, totalBytes: 0 };
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text;
+    statusEl.classList.toggle('bad', kind === 'bad');
+    statusEl.classList.toggle('good', kind === 'good');
+  }
+
+  function formatBytes(bytes) {
+    if (bytes === 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(1024));
+    return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`;
+  }
+
+  // ---------- room theme accent (matches the main page's themes) ----------
+  const ACCENTS = {
+    amber: { dark: '#e8a33d', light: '#c9822a' },
+    midnight: { dark: '#4fb3d9', light: '#1e8bbd' },
+    forest: { dark: '#7fbf6a', light: '#4c9536' },
+    rosewood: { dark: '#e0708a', light: '#c14e6d' },
+    mono: { dark: '#e9eaec', light: '#2c2f36' },
+  };
+  function applyAccent(themeKey) {
+    const t = ACCENTS[themeKey] || ACCENTS.amber;
+    const light = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+    document.documentElement.style.setProperty('--accent', light ? t.light : t.dark);
+  }
+
+  // ---------- share-link token (same format as the main page) ----------
+  function decodeShareToken(token) {
+    try {
+      const bin = atob(token.replace(/-/g, '+').replace(/_/g, '/'));
+      const key = 'tunnel-file-wizard-share-v1';
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i) ^ key.charCodeAt(i % key.length);
+      }
+      const payload = JSON.parse(new TextDecoder().decode(bytes));
+      return { code: payload.c || '', password: payload.p || '' };
+    } catch {
+      return null;
+    }
+  }
+
+  // Room code + password come from the URL the QR encoded. Fragment first
+  // (the token never reaches any server), then legacy hash params, then
+  // the query string. Nothing here? The manual entry is shown instead.
+  function readRoomFromUrl() {
+    if (location.hash) {
+      const params = new URLSearchParams(location.hash.slice(1));
+      if (params.has('t')) {
+        const decoded = decodeShareToken(params.get('t'));
+        if (decoded && decoded.code) return decoded;
+      }
+      const code = params.get('code') || '';
+      if (code) return { code, password: params.get('pw') || '' };
+    }
+    const q = new URLSearchParams(location.search);
+    const code = q.get('room') || q.get('code') || '';
+    if (code) return { code, password: q.get('pw') || '' };
+    return null;
+  }
+
+  // ---------- signaling + WebRTC ----------
+  async function loadIceConfig() {
+    try {
+      const res = await fetch('/ice-config');
+      const data = await res.json();
+      iceServers = data.iceServers || [];
+    } catch {
+      iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+    }
+  }
+
+  function connectSignaling() {
+    return new Promise((resolve) => {
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      ws = new WebSocket(`${proto}://${location.host}`);
+      ws.onopen = () => resolve(ws);
+    });
+  }
+
+  function sendSignal(data) {
+    ws.send(JSON.stringify({ type: 'signal', data }));
+  }
+
+  function setupSenderPc() {
+    pc = new RTCPeerConnection({ iceServers });
+    pc.onicecandidate = (e) => {
+      if (e.candidate) sendSignal({ candidate: e.candidate });
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (transferActive) setStatus('Connection lost — the transfer was interrupted. Re-scan the QR code to try again.', 'bad');
+        pickLabel.classList.add('disabled');
+      }
+    };
+    dc = pc.createDataChannel('file');
+    dc.binaryType = 'arraybuffer';
+    dc.onopen = () => {
+      setStatus('Connected. Choose a file to send.', 'good');
+      pickLabel.classList.remove('disabled');
+      maybeSend();
+    };
+    dc.onclose = () => {
+      if (transferActive) setStatus('Connection closed mid-transfer. Re-scan the QR code to try again.', 'bad');
+      pickLabel.classList.add('disabled');
+    };
+  }
+
+  async function join(code, password) {
+    roomId = (code || '').trim().toLowerCase();
+    roomPassword = password || '';
+    if (!roomId) {
+      setStatus('Enter the code from the PC to connect.', 'bad');
+      manualEl.classList.remove('hidden');
+      return;
+    }
+    manualEl.classList.add('hidden');
+    setStatus('Connecting…');
+    peerLineEl.textContent = 'Connecting…';
+    pickLabel.classList.add('disabled');
+    await loadIceConfig();
+    await connectSignaling();
+
+    ws.onmessage = async (evt) => {
+      const msg = JSON.parse(evt.data);
+
+      if (msg.type === 'joined') {
+        if (msg.theme) applyAccent(msg.theme);
+        peerLineEl.textContent = msg.senderName
+          ? `Sending to ${msg.senderName}`
+          : 'Connected to the PC';
+        setStatus('Setting up a direct link…');
+        setupSenderPc();
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        sendSignal({ sdp: pc.localDescription });
+      }
+
+      if (msg.type === 'error') {
+        setStatus(msg.message, 'bad');
+        peerLineEl.textContent = 'Could not connect.';
+        manualEl.classList.remove('hidden');
+        if (msg.code === 'BAD_PASSWORD') manualPw.focus();
+        else manualCode.focus();
+      }
+
+      if (msg.type === 'signal') {
+        const data = msg.data;
+        if (data.sdp && data.sdp.type === 'answer') {
+          await pc.setRemoteDescription(data.sdp);
+        } else if (data.candidate) {
+          try { await pc.addIceCandidate(data.candidate); } catch {}
+        }
+      }
+
+      if (msg.type === 'peer-left') {
+        if (!transferActive) setStatus('The PC closed this transfer.', 'bad');
+        pickLabel.classList.add('disabled');
+      }
+    };
+
+    ws.send(JSON.stringify({ type: 'join', roomId, password: roomPassword }));
+  }
+
+  // ---------- sending (same wire protocol as the main page) ----------
+  function maybeSend() {
+    if (!pendingFiles.length) return;
+    if (!dc || dc.readyState !== 'open') {
+      setStatus('Connecting to the PC… your file will send as soon as the link is up.');
+      return;
+    }
+    sendFilesOverChannel(dc, pendingFiles);
+    pendingFiles = [];
+  }
+
+  function sendFilesOverChannel(channel, files) {
+    sendState.sentBytes = 0;
+    sendState.totalBytes = files.reduce((a, f) => a + f.size, 0);
+    const multi = files.length > 1;
+    setStatus(multi ? `Sending 1 of ${files.length}…` : `Sending ${files[0].name}…`);
+    progressEl.classList.add('on');
+    progressLabel.classList.add('on');
+    updateProgressLabel(0, sendState.totalBytes, multi ? 'File 1 of ' + files.length + ' · ' : '');
+    transferActive = true;
+
+    let chain = Promise.resolve();
+    files.forEach((file, i) => {
+      chain = chain.then(() => {
+        if (channel.readyState !== 'open') throw new Error('closed');
+        if (multi) setStatus(`Sending file ${i + 1} of ${files.length}: ${file.name}…`);
+        channel.send(JSON.stringify({
+          type: 'meta', name: file.name, size: file.size,
+          mime: file.type || 'application/octet-stream',
+          index: i + 1, total: files.length
+        }));
+        return streamFile(channel, file, (n) => {
+          sendState.sentBytes += n;
+          const pct = sendState.totalBytes > 0
+            ? Math.min(100, Math.round((sendState.sentBytes / sendState.totalBytes) * 100)) : 100;
+          progressFill.style.width = pct + '%';
+          updateProgressLabel(sendState.sentBytes, sendState.totalBytes,
+            multi ? `File ${i + 1} of ${files.length} · ` : '');
+        }).then(() => {
+          if (channel.readyState === 'open') channel.send(JSON.stringify({ type: 'done' }));
+        });
+      });
+    });
+    chain.then(() => {
+      if (channel.readyState === 'open') channel.send(JSON.stringify({ type: 'all-done', count: files.length }));
+      transferActive = false;
+      setStatus(multi ? `All ${files.length} files sent. You can close this page.` : 'Sent. You can close this page.', 'good');
+    }).catch(() => {
+      // connection dropped mid-send; the channel/connection handlers own the UI from here
+    });
+  }
+
+  function streamFile(channel, file, onChunk) {
+    return new Promise((resolve) => {
+      let offset = 0;
+      const reader = new FileReader();
+      function sendNextChunk() {
+        if (channel.readyState !== 'open') { resolve(); return; }
+        if (offset >= file.size) { resolve(); return; }
+        if (channel.bufferedAmount > BUFFER_HIGH_WATER) {
+          setTimeout(sendNextChunk, 50);
+          return;
+        }
+        reader.readAsArrayBuffer(file.slice(offset, offset + CHUNK_SIZE));
+      }
+      reader.onload = () => {
+        if (channel.readyState !== 'open') { resolve(); return; }
+        channel.send(reader.result);
+        offset += reader.result.byteLength;
+        onChunk(reader.result.byteLength);
+        sendNextChunk();
+      };
+      sendNextChunk();
+    });
+  }
+
+  function updateProgressLabel(done, total, prefix) {
+    const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
+    const left = Math.max(0, total - done);
+    progressLabel.textContent = `${prefix || ''}${Math.round(pct)}% · ${formatBytes(done)} sent · ${formatBytes(left)} left`;
+  }
+
+  // ---------- file picking ----------
+  fileInput.addEventListener('change', () => {
+    if (!fileInput.files.length) return;
+    const files = Array.from(fileInput.files);
+    const tooBig = files.filter(f => f.size > MAX_FILE_SIZE_BYTES);
+    const ok = files.filter(f => f.size <= MAX_FILE_SIZE_BYTES);
+    if (!ok.length) {
+      fnameEl.textContent = `${tooBig.map(f => f.name).join(', ')} — over the ${formatBytes(MAX_FILE_SIZE_BYTES)} limit.`;
+      fnameEl.classList.remove('hidden');
+      fnameEl.classList.add('bad');
+      return;
+    }
+    const totalBytes = ok.reduce((a, f) => a + f.size, 0);
+    const shown = ok.slice(0, 3).map(f => f.name).join(', ');
+    const more = ok.length > 3 ? ` and ${ok.length - 3} more` : '';
+    const skipped = tooBig.length ? ` (${tooBig.length} skipped: over size limit)` : '';
+    fnameEl.textContent = `${ok.length} file${ok.length > 1 ? 's' : ''} (${formatBytes(totalBytes)}): ${shown}${more}${skipped}`;
+    fnameEl.classList.remove('hidden');
+    fnameEl.classList.remove('bad');
+    pendingFiles = ok;
+    fileInput.value = '';
+    maybeSend();
+  });
+
+  btnManual.addEventListener('click', () => {
+    join(manualCode.value, manualPw.value);
+  });
+  manualCode.addEventListener('keydown', (e) => { if (e.key === 'Enter') join(manualCode.value, manualPw.value); });
+  manualPw.addEventListener('keydown', (e) => { if (e.key === 'Enter') join(manualCode.value, manualPw.value); });
+
+  window.addEventListener('beforeunload', (e) => {
+    if (transferActive) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
+  // ---------- start ----------
+  const fromUrl = readRoomFromUrl();
+  if (fromUrl) {
+    // Clear the fragment so a screenshot/history entry doesn't keep
+    // displaying the token in plain sight.
+    history.replaceState(null, '', location.pathname + location.search);
+    join(fromUrl.code, fromUrl.password);
+  } else {
+    setStatus('Enter the code from the PC to connect.');
+    peerLineEl.textContent = 'No code in the link — enter it below.';
+    manualEl.classList.remove('hidden');
+  }
+})();
+</script>
+</body>
+</html>
